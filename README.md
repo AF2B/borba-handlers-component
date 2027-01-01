@@ -11,7 +11,7 @@ JSON body within a limit, and turns every failure into a typed error whose body 
 ```clojure
 io.github.af2b/borba-handlers-component
 {:git/url "https://github.com/AF2B/borba-handlers-component"
- :git/tag "v2.0.0"
+ :git/tag "v2.1.0"
  :git/sha "<the commit of the tag, printed in the release notes>"}
 ```
 
@@ -40,6 +40,7 @@ The function receives one map and returns a response map. A `:body` that is a ma
 | `:components` | The components of the service |
 | `:body-params` | The JSON body as data with keyword keys; `{}` without a body or with a JSON `null` |
 | `:query-params` | The query string, as a map with keyword keys |
+| `:body-bytes` | The body as it came, for a handler that asks for bytes |
 | `:path-params` | The parameters of the path |
 | `:header-params` | The headers, with lower-case string keys |
 | `:request-id` | The id of the request, also in the logs and in the response |
@@ -66,7 +67,8 @@ The handlers are found by the `defmethod`s that have been loaded, so the namespa
 |---|---|---|
 | `:components` | The components of the service, handed to every handler | none |
 | `:interceptors` | The map that `borba-interceptors-component` builds, where the interceptors a handler asks for are looked up | none |
-| `:max-body-bytes` | The largest request body, in bytes | 1048576 (1 MiB) |
+| `:max-body-bytes` | The largest request body, in bytes, for the handlers that do not say otherwise | 1048576 (1 MiB) |
+| `:error-response` | A function that answers an error, for a service with an error format of its own | the typed body below |
 
 ### Interceptors for one handler
 
@@ -81,6 +83,26 @@ registered under in `borba-interceptors-component`:
 
 A keyword that is not in `:interceptors` fails the start, naming the handler and the keyword.
 
+### A body that is not JSON
+
+A handler takes JSON unless it says otherwise. It can take the bytes as they came, or read the stream by itself, and it can have
+a limit of its own:
+
+```clojure
+(defmethod registry/handler-body :photo/upload
+  [_]
+  {:kind :bytes :max-body-bytes 10485760})
+```
+
+| Kind | What the handler gets |
+|---|---|
+| `:json` | The data in `:body-params`. A body that is not `application/json` is a 415 |
+| `:bytes` | A byte array in `:body-bytes`, whatever the media type |
+| `:stream` | The unread stream, in the `:body` of `:request`. Only the length the request declares is checked against the limit |
+
+What is not there is the default: `:json`, and the limit of `:service/handlers`. A kind that does not exist fails the start,
+naming the handler.
+
 ## The chain
 
 Every handler runs these, in this order:
@@ -93,7 +115,7 @@ Every handler runs these, in this order:
 | `inject-components` | Puts the components of the service in the request |
 | `parse-query` | Reads the query string |
 | `parse-path-params`, `parse-headers` | Make sure `:path-params` is there, and copy `:headers` to `:headers-map` |
-| `parse-body` | Reads a strict JSON body within a limit |
+| `parse-body` | Reads the body within a limit: strict JSON, unless the handler asks for another kind |
 | `json-response` | Writes a map or collection body as JSON on the way out |
 
 The request id and the error handler come first so that everything after them, and every failure, has an id and a response of
@@ -167,6 +189,21 @@ The codes of the statuses that have one: 400 `bad-request`, 401 `unauthorized`, 
 405 `method-not-allowed`, 409 `conflict`, 413 `payload-too-large`, 415 `unsupported-media-type`, 422 `validation-failed`,
 429 `too-many-requests`, 500 `internal-error`, 502 `bad-gateway`, 503 `service-unavailable` and 504 `gateway-timeout`.
 
+### An error format of your own
+
+A service whose clients expect another body, such as the problem details of RFC 9457, gives `:service/handlers` the function that
+writes it. It receives a map with the `:status`, `:code`, `:message`, `:details` and `:request-id` of the error and returns the
+response. The cause of a failure of the server never reaches it: that is only in the log.
+
+```clojure
+(defmethod ig/init-key :things/error-response
+  [_ _]
+  (fn [{:keys [status code message request-id]}]
+    {:status  status
+     :headers {"Content-Type" "application/problem+json"}
+     :body    (json/write-json {:title message :code code :request-id request-id})}))
+```
+
 ### What no route matches
 
 `:borba/not-found` is a handler of its own, reserved, with a short chain that reads no body. `borba-routes-component` sends the
@@ -178,6 +215,7 @@ requests that no route matches to it, so they get the same typed 404, with a req
 |---|---|
 | `borba.handlers.registry/handler` | Registers the handler of a keyword |
 | `borba.handlers.registry/handler-interceptors` | Names the interceptors a handler asks for |
+| `borba.handlers.registry/handler-body` | Says how a handler takes the body, and its limit |
 | `borba.handlers.component/build` | Builds the chains of every registered handler |
 | `:service/handlers` | The Integrant key that does it |
 | `borba.handlers.interceptors` | The interceptors of the chain, and `body-parser` to set the limit of one |

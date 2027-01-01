@@ -7,6 +7,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.0] - 2027-01-01
+
+### Added
+
+- `borba.handlers.registry/handler-body`, with which a handler says how it takes the body of a request: as `:json`, which is
+  still the default, as `:bytes` in `:body-bytes`, whatever its media type, or as a `:stream` that is not read. It also sets the
+  largest body of that handler with `:max-body-bytes`.
+- `:error-response` in `:service/handlers`, a function that answers the errors of a service whose format is not the one of
+  `borba.handlers.errors`, such as RFC 9457. It answers what no route matches too.
+- `borba.handlers.interceptors/failure-handler` and `borba.handlers.errors/typed-response`.
+
 ## [2.0.0] - 2026-10-06
 
 ### Added
@@ -60,6 +71,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 First release: the `handler`, `interceptor` and `handler-interceptors` registries, the `:service/handlers` Integrant component
 and the interceptors that parse the request and write the response as JSON.
 
-[Unreleased]: https://github.com/AF2B/borba-handlers-component/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/AF2B/borba-handlers-component/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/AF2B/borba-handlers-component/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/AF2B/borba-handlers-component/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/AF2B/borba-handlers-component/releases/tag/v1.0.0

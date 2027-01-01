@@ -16,6 +16,7 @@
 
      :components     the components of the service
      :body-params    the JSON body, as data with keyword keys; {} without a body
+     :body-bytes     the body as it came, for a handler that asks for bytes
      :query-params   the query string, as a map with keyword keys
      :path-params    the parameters of the path
      :header-params  the headers, with lower-case string keys
@@ -29,7 +30,14 @@
 
      (defmethod registry/handler-interceptors :admin/dashboard
        [_]
-       [:auth/admin :audit/log-access])")
+       [:auth/admin :audit/log-access])
+
+   A handler that does not take JSON, or that takes more or less than the limit
+   of the service, says so:
+
+     (defmethod registry/handler-body :photo/upload
+       [_]
+       {:kind :bytes :max-body-bytes 10485760})")
 
 (defmulti handler
   "Builds the function that handles the requests of a handler key.
@@ -53,3 +61,15 @@
 (defmethod handler-interceptors :default
   [_dispatch-key]
   [])
+
+(defmulti handler-body
+  "Returns how a handler receives the body of a request, as a map of :kind, one
+   of borba.handlers.interceptors/body-kinds, and :max-body-bytes, the largest
+   body it takes. What is not there is the default: JSON, and the limit of
+   `:service/handlers`.
+   - dispatch-key: the keyword that routes refer to the handler by"
+  (fn [dispatch-key] dispatch-key))
+
+(defmethod handler-body :default
+  [_dispatch-key]
+  {})

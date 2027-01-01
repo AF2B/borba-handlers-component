@@ -18,26 +18,31 @@
   "Registers handlers for the duration of a function, and removes them after
    it. A handler is a function of the components that returns the function
    that handles the requests; the interceptors it asks for are listed under
-   :interceptors.
+   :interceptors, and how it takes its body is under :body.
    - handlers: a map from the handler key to a map of :handler and, optionally,
-     :interceptors
+     :interceptors and :body
    - f: a function of no arguments"
   [handlers
    f]
-  (doseq [[handler-key {:keys [handler interceptors]}] handlers]
+  (doseq [[handler-key {:keys [handler interceptors body]}] handlers]
     (.addMethod ^MultiFn registry/handler
                 handler-key
                 (fn [_ components] (handler components)))
     (when interceptors
       (.addMethod ^MultiFn registry/handler-interceptors
                   handler-key
-                  (fn [_] interceptors))))
+                  (fn [_] interceptors)))
+    (when body
+      (.addMethod ^MultiFn registry/handler-body
+                  handler-key
+                  (fn [_] body))))
   (try
     (f)
     (finally
       (doseq [handler-key (keys handlers)]
         (remove-method registry/handler handler-key)
-        (remove-method registry/handler-interceptors handler-key)))))
+        (remove-method registry/handler-interceptors handler-key)
+        (remove-method registry/handler-body handler-key)))))
 
 (defn- thrown-data
   [f]
@@ -236,6 +241,87 @@
         (fn []
           (is (= :borba.handlers.component/invalid-handler-interceptors
                  (:error (thrown-data #(component/build {}))))))))))
+
+(deftest handler-body-test
+  (let [size    (fn [_components]
+                  (fn [{:keys [^bytes body-bytes body-params]}]
+                    {:status 200
+                     :body   {:bytes  (alength body-bytes)
+                              :params body-params}}))
+        unread  (fn [_components]
+                  (fn [{:keys [request]}]
+                    {:status 200
+                     :body   {:text (slurp (:body request))}}))
+        sending (fn [text & [headers]]
+                  {:request-method :post
+                   :headers        (merge {"content-type" "image/png"} headers)
+                   :body           text})]
+    (with-registered
+      {::bytes  {:handler size :body {:kind :bytes :max-body-bytes 8}}
+       ::stream {:handler unread :body {:kind :stream :max-body-bytes 8}}
+       ::small  (assoc echo :body {:max-body-bytes 8})}
+      (fn []
+        (let [handlers (component/build {})]
+          (testing "a handler may take the body as it came"
+            (is (= {:bytes 8 :params {}}
+                   (:body (call handlers ::bytes (sending "12345678")))))
+            (is (= {:bytes 0 :params {}}
+                   (:body (call handlers ::bytes {})))))
+
+          (testing "a handler may read the body by itself"
+            (is (= {:text "1234"}
+                   (:body (call handlers ::stream (sending "1234"))))))
+
+          (testing "each handler has its own limit"
+            (is (= 413 (:status (call handlers
+                                      ::bytes
+                                      (sending "123456789")))))
+            (is (= 413 (:status (call handlers
+                                      ::stream
+                                      (sending "1" {"content-length" "9"})))))
+            (is (= 413 (:status (call handlers
+                                      ::small
+                                      (json-post "{\"name\":1}")))))))))
+
+    (testing "what a handler cannot ask for fails the start naming it"
+      (doseq [body [{:kind :xml} {:kind nil} {:max-body-bytes 0}]]
+        (with-registered
+          {::wrong (assoc echo :body body)}
+          (fn []
+            (is (= {:error       :borba.handlers.component/invalid-handler-body
+                    :handler-key ::wrong}
+                   (select-keys (thrown-data #(component/build {}))
+                                [:error :handler-key])))))))))
+
+(deftest error-response-test
+  (let [own (fn [{:keys [status code request-id]}]
+              {:status  status
+               :headers {"Content-Type" "application/problem+json"}
+               :body    (jsonista/write-value-as-string
+                         {:title (name code) :id request-id})})
+        ask {:headers {"x-request-id" "abc"}}]
+    (with-registered
+      {::crash {:handler (fn [_components]
+                           (fn [_request] (throw (IllegalStateException.))))}}
+      (fn []
+        (let [handlers (component/build {:error-response own})]
+          (testing "a service may answer its errors in its own format"
+            (let [answer (atom nil)]
+              (logging/call-capturing
+               #(reset! answer (call handlers ::crash ask)))
+              (is (= 500 (:status @answer)))
+              (is (= {:title "internal-error" :id "abc"} (:body @answer)))
+              (is (= "application/problem+json"
+                     (get-in @answer [:headers "Content-Type"])))))
+
+          (testing "and what no route matches is answered in it too"
+            (is (= {:title "not-found" :id "abc"}
+                   (:body (call handlers component/not-found-key ask)))))))))
+
+  (testing "what cannot answer an error fails the start"
+    (is (= {:error          :borba.handlers.component/invalid-error-response
+            :error-response "text"}
+           (thrown-data #(component/build {:error-response "text"}))))))
 
 (deftest invalid-registration-test
   (testing "a handler that is not a function fails the start"
