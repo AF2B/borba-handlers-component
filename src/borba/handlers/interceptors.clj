@@ -8,7 +8,8 @@
      parse-query         reads the query string into :query-params
      parse-path-params   makes sure :path-params is there
      parse-headers       copies :headers into :headers-map
-     parse-body          reads a JSON body into :body-params, within a limit
+     parse-body          reads the body, within a limit: JSON into :body-params
+                         unless the handler asks for bytes or for the stream
      json-response       writes a map or collection body as JSON on the way out
 
    The request-id and the error handler come first so that everything after
@@ -90,21 +91,31 @@
 
 ;; Failures
 
-(def http-error-handler
-  "Turns any exception of the chain into a response with the typed body of
-   borba.handlers.errors. A failure of the server is logged with its cause and
-   the request id; none of it reaches the client."
+(defn failure-handler
+  "Returns an interceptor that turns any exception of the chain into a
+   response. A failure of the server is logged with its cause and the request
+   id; none of it reaches the client.
+   - error-response: a function of a map with the :status, :code, :message,
+     :details and :request-id of the error that returns the response to it
+     (default: borba.handlers.errors/typed-response)"
+  [{:keys [error-response]
+    :or   {error-response errors/typed-response}}]
   {:name  ::http-error-handler
    :error (fn [ctx ex]
-            (let [{:keys [status code message details cause]}
-                  (errors/describe ex)
-
-                  id (get-in ctx [:request :request-id])]
-              (when cause
+            (let [id          (get-in ctx [:request :request-id])
+                  description (errors/describe ex)]
+              (when-let [cause (:cause description)]
                 (log/error cause (str "request " id " failed")))
               (assoc ctx
                      :response
-                     (errors/response status code message id details))))})
+                     (error-response (-> description
+                                         (dissoc :cause)
+                                         (assoc :request-id id))))))})
+
+(def http-error-handler
+  "The error handler that answers with the typed body of
+   borba.handlers.errors."
+  (failure-handler {}))
 
 ;; The request
 
@@ -192,51 +203,84 @@
     (.readNBytes body (int (inc max-body-bytes)))
     (byte-array 0)))
 
-(defn- read-body
-  [request max-body-bytes]
+(defn- limited-bytes
+  "Returns the bytes of the body, or refuses it when it is over the limit."
+  ^bytes [request max-body-bytes]
   (let [declared (declared-length request)]
     (when (and declared (> declared max-body-bytes))
       (throw (too-large max-body-bytes)))
     (let [body (body-bytes request max-body-bytes)]
-      (cond
-        (> (alength body) max-body-bytes)
-        (throw (too-large max-body-bytes))
+      (when (> (alength body) max-body-bytes)
+        (throw (too-large max-body-bytes)))
+      body)))
 
-        (zero? (alength body))
-        empty-body-params
+(defn- json-body
+  "Returns the JSON body of a request as data."
+  [request max-body-bytes]
+  (let [body (limited-bytes request max-body-bytes)]
+    (cond
+      (zero? (alength body))
+      empty-body-params
 
-        (not (json-media-type? request))
-        (throw (ex-info "The request body must be application/json."
-                        {:status status-unsupported-media-type
-                         :error  :unsupported-media-type}))
+      (not (json-media-type? request))
+      (throw (ex-info "The request body must be application/json."
+                      {:status status-unsupported-media-type
+                       :error  :unsupported-media-type}))
 
-        :else
-        (try
-          (let [value (json/read-json body)]
-            (if (nil? value) empty-body-params value))
-          (catch JsonProcessingException _
-            (throw (ex-info "The request body is not valid JSON."
-                            {:status status-bad-request
-                             :error  :invalid-json}))))))))
+      :else
+      (try
+        (let [value (json/read-json body)]
+          (if (nil? value) empty-body-params value))
+        (catch JsonProcessingException _
+          (throw (ex-info "The request body is not valid JSON."
+                          {:status status-bad-request
+                           :error  :invalid-json})))))))
+
+(def body-kinds
+  "How a handler can receive the body of a request: :json, as data in
+   :body-params; :bytes, as a byte array in :body-bytes, whatever its media
+   type; or :stream, left unread in the :body of the :request."
+  #{:json :bytes :stream})
 
 (defn body-parser
-  "Returns an interceptor that reads the body of a request into :body-params.
-   The body must be JSON, read strictly (see borba.handlers.json), and no
-   larger than the limit, which is checked against what the request declares
-   and against what it sends. A request without a body, or with a JSON null,
-   has an empty map. A body that is too large is refused with 413, one that is
-   not JSON with 415, and one that is not valid JSON with 400.
+  "Returns an interceptor that reads the body of a request, no larger than the
+   limit, which is checked against what the request declares and against what
+   it sends. A body that is too large is refused with 413.
+
+   As :json, which is the default, the body goes to :body-params. It is read
+   strictly (see borba.handlers.json), and a request without a body, or with a
+   JSON null, has an empty map. A body that is not JSON is refused with 415,
+   and one that is not valid JSON with 400.
+
+   As :bytes, it goes to :body-bytes as it came. As :stream, nothing is read:
+   the limit is checked only against what the request declares, and the handler
+   answers for the rest.
+   - kind: one of `body-kinds` (default :json)
    - max-body-bytes: the largest body in bytes (default 1 MiB)"
-  [{:keys [max-body-bytes]
-    :or   {max-body-bytes default-max-body-bytes}}]
+  [{:keys [kind max-body-bytes]
+    :or   {kind           :json
+           max-body-bytes default-max-body-bytes}}]
   {:name  ::parse-body
-   :enter (fn [ctx]
-            (assoc-in ctx
-                      [:request :body-params]
-                      (read-body (:request ctx) max-body-bytes)))})
+   :enter (fn [{:keys [request] :as ctx}]
+            (case kind
+              :json
+              (assoc-in ctx
+                        [:request :body-params]
+                        (json-body request max-body-bytes))
+
+              :bytes
+              (assoc-in ctx
+                        [:request :body-bytes]
+                        (limited-bytes request max-body-bytes))
+
+              :stream
+              (let [declared (declared-length request)]
+                (when (and declared (> declared max-body-bytes))
+                  (throw (too-large max-body-bytes)))
+                ctx)))})
 
 (def parse-body
-  "The body parser with the default limit."
+  "The body parser for JSON with the default limit."
   (body-parser {}))
 
 ;; The response

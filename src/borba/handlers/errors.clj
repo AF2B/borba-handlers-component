@@ -119,3 +119,15 @@
 
                (some? details)
                (assoc :details details)))})
+
+(defn typed-response
+  "Returns the response to an error given as a map, which is what the error
+   handler calls unless the service has its own.
+   - error: a map of :status, :code and :message, with :details and :request-id
+     when there are some"
+  [error]
+  (response (:status error)
+            (:code error)
+            (:message error)
+            (:request-id error)
+            (:details error)))
